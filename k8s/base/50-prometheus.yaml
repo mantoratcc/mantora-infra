@@ -1,0 +1,231 @@
+# O Prometheus dentro do cluster.
+#
+# A diferença em relação ao Compose não é de configuração, é de método: lá os alvos são uma
+# lista fixa; aqui eles são descobertos. Pod novo com a anotação `prometheus.io/scrape` entra
+# na coleta sozinho — o que é o que faz `kubectl scale` ser demonstrável, porque a segunda
+# réplica da API aparece como alvo novo sem ninguém editar arquivo.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: mantora
+---
+# ClusterRole, e não Role: a descoberta precisa ler `nodes`, que não pertencem a namespace
+# nenhum. Só leitura, e só do que a descoberta usa.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mantora-prometheus
+rules:
+  # `nodes/proxy` não é redundante com `nodes/metrics`, e a diferença é o que fazia o alvo do
+  # cAdvisor voltar 403. A coleta vai por `/api/v1/nodes/<no>/proxy/metrics/cadvisor`, isto é,
+  # pelo proxy do apiserver, e esse caminho pede o subrecurso `proxy`. O `nodes/metrics` só
+  # bastaria falando direto com o kubelet na porta 10250.
+  - apiGroups: [""]
+    resources: ["nodes", "nodes/metrics", "nodes/proxy", "services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/metrics", "/metrics/cadvisor"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mantora-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mantora-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: mantora
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: mantora
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        ambiente: kubernetes
+
+    scrape_configs:
+      # ---------------------------------------------------------------
+      # A aplicação, por anotação no pod
+      # ---------------------------------------------------------------
+      - job_name: mantora-api
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [mantora]
+        relabel_configs:
+          # Só quem pediu. Sem este filtro, o Prometheus tentaria ler /metrics do Postgres e
+          # do Redis e encheria a tela de alvos vermelhos que nunca deveriam estar lá.
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          # Junta o IP do pod com a porta da anotação. É o endereço real do alvo.
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            target_label: __address__
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+          # `papel` é o rótulo que separa API de worker, e é o mesmo nome que o Compose usa:
+          # assim os painéis e os alertas valem nos dois ambientes sem variante.
+          - source_labels: [__meta_kubernetes_pod_label_papel]
+            action: replace
+            target_label: papel
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: pod
+
+      # ---------------------------------------------------------------
+      # Contêineres, pelo cAdvisor do kubelet
+      # ---------------------------------------------------------------
+      # É o que atende "coletar as métricas dos containers": no Kubernetes o cAdvisor já vem
+      # embutido no kubelet, então não há contêiner a mais para subir — só o caminho certo e a
+      # permissão para lê-lo.
+      - job_name: cadvisor
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          # O certificado do kubelet é emitido para o nome interno do nó, que raramente casa
+          # com o endereço pelo qual se chega nele. Em cluster local, verificar aqui só
+          # produziria falha de coleta sem ganho de segurança: a conexão não sai do nó.
+          insecure_skip_verify: true
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - action: labelmap
+            regex: __meta_kubernetes_node_label_(.+)
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+        metric_relabel_configs:
+          # O detalhe que faz o painel de infraestrutura funcionar nos dois ambientes.
+          #
+          # No Docker, o cAdvisor rotula cada série com `name` (o nome do contêiner). No
+          # Kubernetes, rotula com `pod`. Copiando `pod` para `name`, as consultas escritas
+          # com `name=~"mantora-.+"` valem aqui também — e é por isso que as cargas de
+          # trabalho levam o prefixo `mantora-` no nome.
+          - source_labels: [pod]
+            target_label: name
+            action: replace
+
+      # ---------------------------------------------------------------
+      # Dependências
+      # ---------------------------------------------------------------
+      - job_name: postgres
+        static_configs:
+          - targets: ["postgres-exporter:9187"]
+
+      - job_name: redis
+        static_configs:
+          - targets: ["redis-exporter:9121"]
+
+      # ---------------------------------------------------------------
+      # O próprio instrumental
+      # ---------------------------------------------------------------
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+
+      - job_name: grafana
+        static_configs:
+          - targets: ["grafana:3000"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-dados
+  namespace: mantora
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 4Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-prometheus
+  namespace: mantora
+spec:
+  replicas: 1
+  # Recreate: o volume é ReadWriteOnce, e o rolling tentaria montar o mesmo disco em dois pods.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      securityContext:
+        # A imagem roda como o usuário 65534, e o volume precisa pertencer a ele: sem isto o
+        # Prometheus sobe e falha ao gravar, com erro de permissão no primeiro bloco.
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.1.0
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
+            - --web.enable-lifecycle
+          ports:
+            - name: http
+              containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: dados
+              mountPath: /prometheus
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: dados
+          persistentVolumeClaim:
+            claimName: prometheus-dados
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: mantora
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http

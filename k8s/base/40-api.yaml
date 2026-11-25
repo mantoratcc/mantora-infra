@@ -1,0 +1,146 @@
+# A API: duas réplicas, sem filas.
+#
+# É a peça que o Redis veio permitir. Com o backplane do SignalR, um evento publicado por
+# qualquer réplica alcança quem está conectado a qualquer outra. Sem ele, duas réplicas
+# significariam metade das pessoas deixando de receber metade das mensagens.
+#
+# Limite conhecido, e registrado aqui porque é visível na tela: presença e "quem está vendo o
+# canal" seguem em memória de cada processo. Com duas réplicas, essas duas respostas ficam
+# parciais. Migrar os três trackers para o Redis é o passo que resolve, e é trabalho de
+# aplicação, não de infraestrutura.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-api
+  namespace: mantora
+  labels:
+    app: mantora-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mantora-api
+  template:
+    metadata:
+      labels:
+        app: mantora-api
+        papel: api
+      annotations:
+        # É por estas três anotações que o Prometheus encontra o pod. A regra de descoberta
+        # está em 50-prometheus.yaml: ela varre os pods do namespace e coleta os que pedirem.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      initContainers:
+        # A API não sobe antes do esquema existir. Sem esta espera, o primeiro pod levanta,
+        # consulta uma tabela que não existe e entra em laço de reinício — e o diagnóstico
+        # aparece como erro de SQL, não como ordem de subida.
+        - name: aguarda-migracao
+          image: postgres:17-alpine
+          command:
+            - sh
+            - -c
+            - |
+              # As aspas em torno de __EFMigrationsHistory são obrigatórias. O Postgres dobra
+              # identificador sem aspas para minúsculas, e o EF cria a tabela com esse
+              # maiúsculo e minúsculo exato: sem as aspas a consulta procura
+              # `__efmigrationshistory`, nunca acha, e a API espera para sempre mesmo com a
+              # migração concluída. Foi o que aconteceu na primeira vez que isto rodou.
+              consulta='select 1 from "__EFMigrationsHistory" limit 1'
+              n=0
+              until psql "$ALVO" -tAc "$consulta" >/dev/null 2>&1; do
+                n=$((n + 1))
+                # A cada dez tentativas, mostra o erro de verdade em vez de repetir a mesma
+                # linha. Sem isto, "a migracao ainda nao terminou" e "a senha esta errada"
+                # produzem saida identica -- e a diferenca entre as duas foi uma tarde de
+                # depuracao na primeira vez que este Job rodou num cluster.
+                if [ $((n % 10)) -eq 1 ]; then
+                  echo "aguardando a migracao (tentativa $n). o psql responde:"
+                  psql "$ALVO" -tAc "$consulta" 2>&1 | head -3 | sed 's/^/  /'
+                fi
+                sleep 3
+              done
+              echo "esquema encontrado na tentativa $((n + 1)); a API pode subir"
+          env:
+            # A ORDEM IMPORTA, e não é estilo. O Kubernetes expande `$(VAR)` no valor de uma
+            # variável usando apenas as declaradas ANTES dela nesta lista. Com ALVO em
+            # primeiro lugar, `$(POSTGRES_PASSWORD)` chega ao contêiner como esses 20
+            # caracteres literais, o psql tenta autenticar com eles, e o init espera para
+            # sempre — com a mensagem "password authentication failed" escondida pelo
+            # `2>&1` do laço. Por isso a senha vem primeiro.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mantora-secret
+                  key: POSTGRES_PASSWORD
+            - name: ALVO
+              value: postgresql://mantora:$(POSTGRES_PASSWORD)@postgres:5432/mantora?sslmode=disable
+      containers:
+        - name: api
+          image: mantora/api:dev
+          # IfNotPresent, e não Always: a imagem é construída na máquina e não existe em
+          # registro nenhum. Com Always, o pod ficaria em ImagePullBackOff tentando baixar
+          # `mantora/api:dev` do Docker Hub.
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: mantora-config
+            - secretRef:
+                name: mantora-secret
+          env:
+            # As filas ficam no worker. Ligadas aqui, cada réplica processaria o mesmo fato de
+            # automação — o `AutomationWorker` ainda não tem trava distribuída.
+            - name: Workers__Habilitados
+              value: "false"
+
+          # Três sondas, com três trabalhos diferentes.
+          #
+          # A de arranque existe porque o arranque desta API faz trabalho de verdade: o cofre
+          # prova a chave-mestra e os baldes do Supabase são conferidos por HTTP. Sem ela, a
+          # sonda de vida mataria o pod no meio disso e o pod nunca chegaria a subir.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          # Vida não checa dependência: banco lento não deve virar reinício em laço, porque
+          # reiniciar a API não conserta banco.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          # Prontidão checa Postgres e Redis: é ela que tira a instância do balanceador quando
+          # a instância não tem como atender.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mantora-api
+  namespace: mantora
+spec:
+  selector:
+    app: mantora-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,0 +1,43 @@
+# A entrada única da Mantora.
+#
+# Três caminhos, uma origem. É isto que permite o frontend ser construído com
+# `NEXT_PUBLIC_API_URL=/api/v1`: o navegador pede ao mesmo host que serviu a página, e a
+# separação entre front e API deixa de existir do lado de fora.
+#
+# Em HTTP e sem TLS de propósito: aqui é localhost. O TLS entra no Ingress do cluster, que é
+# onde ele faz diferença.
+
+:8080 {
+	log {
+		output stdout
+		format console
+	}
+
+	# A ordem importa: o Caddy casa por especificidade, então as rotas da API vêm antes do
+	# coringa do frontend.
+
+	# O hub do SignalR.
+	#
+	# Precisa vir separado da API porque é WebSocket: a conexão é aberta uma vez e fica. O
+	# Caddy 2 encaminha o upgrade sozinho, mas o tempo de leitura precisa ser desligado — com
+	# o padrão, a conexão cai a cada poucos minutos e o cliente reconecta em laço.
+	handle /hubs/* {
+		reverse_proxy api:8080 {
+			transport http {
+				read_timeout 0
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+
+	# /metrics não aparece aqui, e é a decisão que importa nesta lista: quem lê é o Prometheus,
+	# de dentro da rede. Publicá-lo entregaria nomes de rota, volume de uso e versão do runtime
+	# a quem só pediu a tela de login.
+
+	handle {
+		reverse_proxy web:3000
+	}
+}

@@ -1,0 +1,57 @@
+# O ponto de entrada do deployment em Kubernetes.
+#
+#   kubectl apply -k deploy
+#
+# Está aqui, e não em k8s/base, por um motivo concreto: o kustomize só lê arquivos de dentro da
+# pasta onde o kustomization está. Os painéis do Grafana e os arquivos de provisionamento vivem
+# em `grafana/`, que é irmã de `k8s/` — e o único jeito de transformá-los em ConfigMap sem
+# duplicá-los é olhar as duas pastas de um nível acima.
+#
+# A alternativa seria manter uma cópia dos painéis dentro de k8s/, e aí o painel do Compose e o
+# do cluster divergiriam na primeira correção aplicada a um só.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - k8s/base
+
+# O namespace precisa estar declarado AQUI também, e não só em k8s/base/kustomization.yaml.
+# O transformador de namespace de um kustomization alcança os recursos dele; o que esta raiz
+# gera — os quatro ConfigMaps do Grafana abaixo — não passa pelo da base. Sem esta linha eles
+# nascem em `default`, o Deployment do Grafana procura no namespace dele e não acha, e o pod
+# fica preso em ContainerCreating com "configmap not found". Foi o que aconteceu na primeira
+# aplicação. Repetir o namespace é inofensivo: a base já põe o mesmo valor nos recursos dela.
+namespace: mantora
+
+generatorOptions:
+  # Sem sufixo de hash no nome.
+  #
+  # O hash é útil: ele muda quando o conteúdo muda, e isso faz o Deployment reiniciar sozinho
+  # ao trocar um painel. O preço é que o nome do ConfigMap deixa de ser previsível, e aqui os
+  # ConfigMaps são referenciados por nome em 52-grafana.yaml. Previsível vale mais num ambiente
+  # que alguém vai depurar à mão: depois de mudar um painel, basta
+  #   kubectl -n mantora rollout restart deploy/mantora-grafana
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: grafana-datasources
+    files:
+      - grafana/provisioning/datasources/prometheus.yml
+
+  - name: grafana-provedores
+    files:
+      - grafana/provisioning/dashboards/mantora.yml
+
+  - name: grafana-alerting
+    files:
+      - grafana/provisioning/alerting/contatos.yml
+      - grafana/provisioning/alerting/regras.yml
+
+  - name: grafana-paineis
+    files:
+      - grafana/dashboards/mantora-aplicacao.json
+      - grafana/dashboards/mantora-infraestrutura.json
+
+# Sem patch nenhum, e isto é resultado e não descuido: `http://prometheus:9090` é o endereço do
+# Prometheus nos dois ambientes — nome de serviço do Compose de um lado, Service do namespace do
+# outro. Os mesmos arquivos de provisionamento valem nos dois sem uma linha de diferença.

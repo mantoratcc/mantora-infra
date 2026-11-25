@@ -1,0 +1,27 @@
+# O que não entra no contexto de build.
+#
+# `node_modules` é o caso que não pode falhar: o da máquina foi instalado no Windows e traz
+# binários nativos de Windows (lightningcss, do Tailwind v4). Copiá-lo para um contêiner Linux
+# não dá erro de cópia — dá erro no build do CSS, que é bem mais difícil de ligar à causa.
+node_modules/
+
+# O build de dentro da imagem é outro: trazer o `.next` da máquina faria o Next reaproveitar
+# cache de um ambiente diferente.
+.next/
+out/
+
+.env
+.env.*
+*.tsbuildinfo
+next-env.d.ts
+
+# Áudio de origem, que só o script de normalização usa e não vai para a aplicação.
+sounds-source/
+
+.git/
+.gitignore
+*.md
+*.log
+*.pem
+.vscode/
+.idea/

@@ -1,0 +1,333 @@
+# A Mantora inteira, em contêineres.
+#
+#   cd deploy/compose
+#   cp .env.example .env     # e preencha os segredos
+#   docker compose up -d --build
+#
+# Depois disso a aplicação está em http://localhost:8080 — uma porta só, porque tudo passa
+# pelo proxy. Grafana em :3001, Prometheus em :9090, caixa de e-mail em :1080.
+#
+# As portas de host não colidem com o ambiente de desenvolvimento: 3000, 5093 e 7880-7882
+# continuam livres para o `subir.ps1`. Os dois podem rodar ao mesmo tempo.
+
+# ---------------------------------------------------------------------------
+# A configuração que API, worker e migração dividem
+# ---------------------------------------------------------------------------
+# Âncora YAML, e não três cópias: um segredo acrescentado em dois dos três lugares produz um
+# contêiner que sobe e um que morre no arranque, e o erro não diz qual chave faltou.
+x-app-ambiente: &app-ambiente
+  ASPNETCORE_ENVIRONMENT: Production
+
+  ConnectionStrings__DefaultConnection: >-
+    Host=postgres;Port=5432;Database=mantora;Username=mantora;Password=${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}
+  ConnectionStrings__Redis: redis:6379
+
+  # O TLS termina no proxy, e aqui dentro só existe HTTP. Com o redirect ligado, toda chamada
+  # vinda do Caddy voltaria 307 para um endereço que a API não atende.
+  Https__Redirecionar: "false"
+
+  # Log em arquivo não serve em contêiner: cresce sem teto na camada de escrita e desaparece
+  # com o contêiner. Quem recolhe é o Docker, pela saída padrão.
+  Serilog__Arquivo__Habilitado: "false"
+
+  Supabase__Url: ${SUPABASE_URL:?defina SUPABASE_URL no .env}
+  Supabase__AnonKey: ${SUPABASE_ANON_KEY:?defina SUPABASE_ANON_KEY no .env}
+  Supabase__ServiceRoleKey: ${SUPABASE_SERVICE_ROLE_KEY:?defina SUPABASE_SERVICE_ROLE_KEY no .env}
+
+  # Sem ela o CofreNoArranque derruba a API de propósito: é melhor não subir do que gravar
+  # credencial de integração em claro.
+  Integrations__MasterKeys: ${INTEGRATIONS_MASTER_KEYS:?defina INTEGRATIONS_MASTER_KEYS no .env}
+
+  LiveKit__Url: ${LIVEKIT_URL:-ws://host.docker.internal:7880}
+  LiveKit__ApiKey: ${LIVEKIT_API_KEY:-devkey}
+  LiveKit__ApiSecret: ${LIVEKIT_API_SECRET:-devsecret_mantora_local_only_change_in_production}
+
+  # Numa rede de contêineres todo destino é endereço privado. Sem isto, a guarda que impede a
+  # API de varrer a rede interna bloquearia qualquer webhook de teste.
+  Webhooks__PermitirRedeLocal: "true"
+
+services:
+  # -------------------------------------------------------------------------
+  # A entrada única
+  # -------------------------------------------------------------------------
+  # É o que faz a imagem do frontend não precisar saber o endereço da API: o navegador pede
+  # tudo para a mesma origem, e é aqui que `/api/v1` e `/hubs` são desviados. De graça, acaba
+  # com o CORS — não há mais origem cruzada para permitir.
+  caddy:
+    image: caddy:2-alpine
+    container_name: mantora-proxy
+    restart: unless-stopped
+    depends_on:
+      - web
+      - api
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "8080:8080"
+
+  # -------------------------------------------------------------------------
+  # Aplicação
+  # -------------------------------------------------------------------------
+  web:
+    build:
+      context: ../../mantora-frontend/mantora-app
+      args:
+        # Caminho relativo: o navegador resolve contra a origem que serviu a página. É o que
+        # permite a mesma imagem valer em localhost, na rede local e no cluster.
+        NEXT_PUBLIC_API_URL: /api/v1
+    image: mantora/web:dev
+    container_name: mantora-web
+    restart: unless-stopped
+    healthcheck:
+      # Node 22 tem fetch global: não precisa de curl na imagem para isto.
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  api:
+    build:
+      context: ../../mantora-backend/mantora-backend/Mantora
+    image: mantora/api:dev
+    container_name: mantora-api
+    restart: unless-stopped
+    environment:
+      <<: *app-ambiente
+      # As filas ficam no worker. Com elas ligadas aqui, subir uma segunda réplica da API faria
+      # o mesmo fato de automação ser processado duas vezes.
+      Workers__Habilitados: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    extra_hosts:
+      # Para alcançar o LiveKit, que roda no compose do backend e não aqui.
+      - "host.docker.internal:host-gateway"
+
+  # Mesma imagem, mesma entrada, chave invertida: é só aqui que as filas e os horários rodam.
+  worker:
+    image: mantora/api:dev
+    container_name: mantora-worker
+    restart: unless-stopped
+    environment:
+      <<: *app-ambiente
+      Workers__Habilitados: "true"
+    depends_on:
+      api:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # -------------------------------------------------------------------------
+  # As migrações, uma vez
+  # -------------------------------------------------------------------------
+  # A API não migra no arranque, e com duas réplicas isso deixaria de ser uma escolha: dois
+  # processos aplicando a mesma migração ao mesmo tempo é como se corrompe um esquema.
+  # Este serviço roda, aplica as 60 migrações e termina. Quem espera por ele é a API, pelo
+  # `service_completed_successfully`.
+  migrate:
+    image: mantora/api:dev
+    container_name: mantora-migrate
+    restart: "no"
+    entrypoint: ["./efbundle"]
+    command: ["--connection", "Host=postgres;Port=5432;Database=mantora;Username=mantora;Password=${POSTGRES_PASSWORD}"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # -------------------------------------------------------------------------
+  # Dependências, em imagem pronta
+  # -------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    container_name: mantora-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mantora
+      POSTGRES_USER: mantora
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}
+    volumes:
+      - postgres-dados:/var/lib/postgresql/data
+    ports:
+      # 5433 e não 5432: deixa a porta padrão livre para qualquer Postgres já instalado na
+      # máquina, e é por aqui que a suíte de testes pode apontar o MANTORA_TEST_DB.
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mantora -d mantora"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mantora-redis
+    restart: unless-stopped
+    # `appendonly` para o cache sobreviver a um reinício do contêiner. Não é dado que importa
+    # perder, mas um cache frio depois de cada `restart` atrapalha a demonstração.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-dados:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  # -------------------------------------------------------------------------
+  # Observabilidade
+  # -------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: mantora-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      # Necessário para o Grafana poder recarregar e para o /-/reload funcionar sem reiniciar.
+      - --web.enable-lifecycle
+    volumes:
+      - ../prometheus:/etc/prometheus:ro
+      - prometheus-dados:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.5.1
+    container_name: mantora-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      # Sem convite para registrar conta: o painel é de dentro da rede e tem um dono só.
+      GF_USERS_ALLOW_SIGN_UP: "false"
+
+      # O SMTP aponta para o Mailpit. É o que transforma "o alerta disparou" em um e-mail que
+      # se abre na tela, sem depender de conta de provedor nenhum.
+      GF_SMTP_ENABLED: "true"
+      GF_SMTP_HOST: mailpit:1025
+      GF_SMTP_FROM_ADDRESS: alertas@mantora.local
+      GF_SMTP_FROM_NAME: Mantora
+      GF_SMTP_SKIP_VERIFY: "true"
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-dados:/var/lib/grafana
+    ports:
+      - "3001:3000"
+
+  # Caixa de entrada de mentira, para o alerta ter onde chegar.
+  mailpit:
+    image: axllent/mailpit:v1.21
+    container_name: mantora-mailpit
+    restart: unless-stopped
+    ports:
+      - "1080:8025"
+
+  # -------------------------------------------------------------------------
+  # Coletores de métrica de contêiner e de máquina
+  # -------------------------------------------------------------------------
+  # É o cAdvisor que atende "coletar as métricas dos containers" ao pé da letra: CPU, memória,
+  # rede, disco e reinício por contêiner, sem a aplicação precisar colaborar.
+  #
+  # ATENÇÃO, nesta máquina ele NÃO entrega métrica por contêiner — e não é defeito de
+  # configuração daqui. Para identificar um contêiner, o cAdvisor lê
+  # `/var/lib/docker/image/<driver>/layerdb/mounts/<id>/mount-id`, que só existe quando o
+  # Docker gerencia as camadas pelo driver clássico. Este Docker Desktop roda com
+  # `UseContainerdSnapshotter: true`: as camadas vivem no store do containerd e aquele
+  # diretório não existe. O cAdvisor então descarta cada contêiner com "failed to identify
+  # the read-write layer ID" e publica só as raízes de cgroup, sem o rótulo `name`. Mexer nas
+  # montagens não resolve — a busca passa pelo `/rootfs`, que é a raiz inteira da VM.
+  #
+  # Consequência: os seis painéis por contêiner do painel de Infraestrutura e os dois alertas
+  # de contêiner ficam vazios AQUI. Enchem num host com o driver clássico, e no Kubernetes a
+  # métrica vem do cAdvisor embutido no kubelet, que não passa por este caminho.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.52.1
+    container_name: mantora-cadvisor
+    restart: unless-stopped
+    privileged: true
+    command:
+      # Só contêineres do Docker. Sem isto, as raízes de cgroup da máquina (`/`, `/docker`,
+      # `/init.scope`) entram como se fossem contêineres e poluem toda consulta por `name`.
+      - --docker_only=true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    devices:
+      - /dev/kmsg
+    ports:
+      - "8081:8080"
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: mantora-node-exporter
+    restart: unless-stopped
+    command:
+      - --path.rootfs=/host
+    pid: host
+    volumes:
+      # Sem `rslave`, que é o que a documentação do node-exporter manda usar.
+      #
+      # No Docker Desktop a raiz da máquina virtual não é um mount compartilhado, e o daemon
+      # recusa a montagem inteira: `path / is mounted on / but it is not a shared or slave
+      # mount`. O contêiner nem chega a arrancar — e o erro aborta o resto do `compose up`.
+      #
+      # O que se perde é enxergar sistemas de arquivos montados depois que o exportador subiu.
+      # Aqui isso não acontece: a raiz que ele mede é a da máquina virtual do Docker, não a do
+      # Windows, e ela não muda enquanto o Compose está no ar. CPU, memória e carga vêm de
+      # `/proc` e do `pid: host`, que não dependem de propagação.
+      - /:/host:ro
+    ports:
+      - "9100:9100"
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: mantora-postgres-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://mantora:${POSTGRES_PASSWORD}@postgres:5432/mantora?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    container_name: mantora-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-dados:
+  redis-dados:
+  prometheus-dados:
+  grafana-dados:

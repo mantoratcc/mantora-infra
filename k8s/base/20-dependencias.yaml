@@ -1,0 +1,142 @@
+# Postgres e Redis, em imagem pronta.
+#
+# Nenhum dos dois é construído aqui: banco e cache são problemas resolvidos, e manter
+# Dockerfile próprio para eles seria assumir manutenção de segurança de algo que já vem
+# mantido.
+#
+# Sobre os nomes: as cargas de trabalho chamam-se `mantora-postgres` e `mantora-redis`, mas os
+# Services continuam `postgres` e `redis`. O prefixo não é enfeite — o nome do pod vem do nome
+# da carga, e os painéis do Grafana selecionam contêiner por `name=~"mantora-.+"`. Sem ele, o
+# banco e o cache sumiriam do painel de infraestrutura no cluster. Os Services ficam curtos
+# porque é por eles que a connection string chama (`Host=postgres`).
+---
+# StatefulSet, e não Deployment.
+#
+# Não é preferência: Deployment com volume trata as réplicas como descartáveis e pode subir a
+# nova antes de desligar a antiga — duas instâncias de Postgres montando o mesmo diretório de
+# dados corrompem o banco. StatefulSet garante identidade estável e um pod por vez.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mantora-postgres
+  namespace: mantora
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: mantora
+            - name: POSTGRES_USER
+              value: mantora
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mantora-secret
+                  key: POSTGRES_PASSWORD
+            # A imagem inicializa o cluster em $PGDATA, e o volume é montado em
+            # /var/lib/postgresql/data. Sem o subdiretório, o `lost+found` de alguns
+            # provisionadores faz a inicialização recusar o diretório por não estar vazio.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: dados
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "mantora", "-d", "mantora"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "mantora", "-d", "mantora"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: dados
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: mantora
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-redis
+  namespace: mantora
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          # Deployment aqui, e sem volume: o que o Redis guarda é cache e canal de eventos.
+          # Perder isso num reinício custa um cache frio, e não dado.
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: mantora
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis

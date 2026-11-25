@@ -1,0 +1,37 @@
+# Os manifestos, em ordem de leitura.
+#
+# A numeração dos arquivos não altera a ordem de aplicação — o Kubernetes não tem ordem entre
+# objetos, e quem resolve dependência são as sondas e os initContainers. Ela existe para quem
+# lê de cima a baixo pela primeira vez.
+#
+# Este não é o ponto de entrada. Aplique a partir de `deploy/`:
+#
+#   kubectl apply -k deploy
+#
+# O motivo está em deploy/kustomization.yaml: é lá que os painéis do Grafana entram, e o
+# kustomize só lê arquivos de dentro da pasta onde o kustomization está.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: mantora
+
+# `labels` e não `commonLabels`: além de a segunda estar depreciada, a antiga injetava o rótulo
+# também nos seletores dos Deployments — e seletor é campo imutável, então acrescentar um
+# rótulo comum depois exigiria apagar e recriar cada objeto. Aqui o rótulo é só identificação.
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: mantora
+
+resources:
+  - 00-namespace.yaml
+  - 10-config.yaml
+  - 20-dependencias.yaml
+  - 30-migracao.yaml
+  - 40-api.yaml
+  - 41-worker.yaml
+  - 42-web.yaml
+  - 50-prometheus.yaml
+  - 51-exportadores.yaml
+  - 52-grafana.yaml
+  - 60-ingress.yaml

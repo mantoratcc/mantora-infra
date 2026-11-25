@@ -1,0 +1,103 @@
+# A entrada única, agora como Ingress.
+#
+# É o mesmo desenho do Caddy no Compose, e pelo mesmo motivo: três caminhos, uma origem. A
+# imagem do frontend foi construída com `NEXT_PUBLIC_API_URL=/api/v1`, então o navegador pede
+# tudo ao host que serviu a página — e é aqui que `/api/v1` e `/hubs` são desviados para a API.
+#
+# `/metrics` não aparece em regra nenhuma, de propósito: quem lê é o Prometheus, de dentro do
+# cluster.
+#
+# Antes de aplicar, é preciso um controlador de Ingress. Nem o minikube nem o Docker Desktop
+# traz um ligado por padrão:
+#   minikube:        minikube addons enable ingress
+#   Docker Desktop:  aplicar o manifesto do ingress-nginx
+#
+# E `mantora.local` precisa apontar para o cluster no arquivo hosts. Sem controlador, o
+# caminho de emergência para demonstrar é:
+#   kubectl -n mantora port-forward svc/mantora-web 3000:3000
+#   kubectl -n mantora port-forward svc/mantora-api 8080:8080
+# — mas aí a origem deixa de ser única e o `/api/v1` relativo não resolve, então a aplicação
+# não funciona assim. O controlador não é opcional para o fluxo completo.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mantora
+  namespace: mantora
+  annotations:
+    # O hub do SignalR mantém a conexão aberta. Com o tempo padrão, ela cai a cada minuto e o
+    # cliente reconecta em laço — o sintoma na tela é a presença piscando sozinha.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: mantora.local
+      http:
+        paths:
+          # Os caminhos específicos primeiro: o ingress-nginx resolve por maior prefixo, mas
+          # deixar o coringa no fim é o que torna a ordem óbvia para quem lê.
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: mantora-api
+                port:
+                  number: 8080
+          - path: /hubs
+            pathType: Prefix
+            backend:
+              service:
+                name: mantora-api
+                port:
+                  number: 8080
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mantora-web
+                port:
+                  number: 3000
+---
+# Painel e caixa de entrada em hosts próprios.
+#
+# Separados da aplicação porque não são a aplicação: ninguém que abre a Mantora deveria
+# tropeçar no Grafana, e um caminho `/grafana` dentro do mesmo host exigiria reescrita de
+# subcaminho — que é onde esse tipo de configuração costuma quebrar.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mantora-observabilidade
+  namespace: mantora
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: grafana.mantora.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: grafana
+                port:
+                  number: 3000
+    - host: prometheus.mantora.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: prometheus
+                port:
+                  number: 9090
+    - host: email.mantora.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mailpit
+                port:
+                  number: 8025

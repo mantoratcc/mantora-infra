@@ -1,0 +1,23 @@
+# O que não entra no contexto de build.
+#
+# Não é só tamanho: `bin/` e `obj/` da máquina são de outro sistema operacional e de outro
+# alvo, e copiá-los para dentro do contêiner faz o build reaproveitar artefato inválido —
+# erro que aparece como falha de compilação sem causa visível.
+
+**/bin/
+**/obj/
+**/.vs/
+**/logs/
+*.user
+
+# Credenciais reais. Este arquivo tem senha de banco e chave de serviço em claro: não há
+# motivo para ele chegar nem ao contexto de build, que fica em cache no daemon do Docker.
+**/appsettings.Development.json
+
+# Chave privada é chave privada, mesmo dentro de uma camada intermediária.
+**/*.pem
+
+**/.git/
+**/.gitignore
+**/*.md
+**/TestResults/

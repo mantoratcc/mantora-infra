@@ -1,0 +1,58 @@
+# As migrações, uma vez por versão.
+#
+# Job, e não initContainer na API.
+#
+# Parece a mesma coisa e não é: initContainer roda uma vez **por pod**, então com duas réplicas
+# da API dois processos aplicariam a mesma migração ao mesmo tempo — e é assim que se corrompe
+# um esquema. Job roda uma vez, ponto, e a API espera por ele.
+#
+# A espera é o initContainer `aguarda-migracao` em 40-api.yaml, e não um `depends_on`: o
+# Kubernetes não tem ordem de subida entre objetos.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mantora-migracao
+  namespace: mantora
+spec:
+  backoffLimit: 3
+  # Some sozinho uma hora depois de terminar. Sem isto, o Job fica na listagem para sempre e um
+  # `kubectl apply` seguinte falha porque Job é imutável.
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: mantora-migracao
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        # O Job sobe junto com o Postgres, e o banco leva alguns segundos para aceitar
+        # conexão. Sem esta espera o Job falha, tenta de novo, e o painel mostra erro onde só
+        # havia ordem de subida.
+        - name: aguarda-postgres
+          image: postgres:17-alpine
+          command:
+            - sh
+            - -c
+            - 'until pg_isready -h postgres -U mantora -d mantora; do echo "aguardando o banco"; sleep 2; done'
+      containers:
+        - name: efbundle
+          image: mantora/api:dev
+          imagePullPolicy: IfNotPresent
+          # O executável que a imagem já traz, gerado no build pelo `dotnet ef migrations
+          # bundle`. Não precisa de SDK nem de dotnet-ef no cluster.
+          command: ["./efbundle"]
+          args:
+            - --connection
+            - $(ConnectionStrings__DefaultConnection)
+          env:
+            - name: ConnectionStrings__DefaultConnection
+              valueFrom:
+                secretKeyRef:
+                  name: mantora-secret
+                  key: ConnectionStrings__DefaultConnection
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi

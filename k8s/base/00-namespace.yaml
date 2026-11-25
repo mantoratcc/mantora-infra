@@ -1,0 +1,10 @@
+# Tudo da Mantora num namespace só.
+#
+# Não é organização: é o que permite apagar o ambiente inteiro com `kubectl delete namespace
+# mantora` e ter certeza de que não sobrou nada espalhado no cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mantora
+  labels:
+    app.kubernetes.io/part-of: mantora

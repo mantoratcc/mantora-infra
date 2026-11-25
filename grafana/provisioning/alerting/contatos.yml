@@ -1,0 +1,36 @@
+# Para onde o alerta vai, e por qual caminho.
+#
+# E-mail, entregue ao Mailpit — a caixa de entrada de mentira que sobe no mesmo Compose. É o
+# que torna o alerta demonstrável sem depender de conta de provedor: dispara, e a mensagem
+# aparece em http://localhost:1080.
+#
+# O SMTP em si é configurado por variável de ambiente no serviço do Grafana (GF_SMTP_*), e não
+# aqui: este arquivo diz o destinatário, não o servidor.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: equipe-mantora
+    receivers:
+      - uid: mantora-email
+        type: email
+        settings:
+          addresses: plantao@mantora.local
+          singleEmail: false
+        # Alerta que se resolve também avisa. Sem isto, quem recebeu o aviso de queda nunca
+        # descobre pelo e-mail que o serviço voltou.
+        disableResolveMessage: false
+
+policies:
+  - orgId: 1
+    receiver: equipe-mantora
+    group_by:
+      - alertname
+      - papel
+    # Trinta segundos para juntar o que chegar quase junto: API fora e Postgres fora durante a
+    # mesma queda viram um e-mail, e não dois.
+    group_wait: 30s
+    group_interval: 5m
+    # Quatro horas até repetir o mesmo alerta ainda aberto. Repetir de minuto em minuto é como
+    # se ensina a filtrar o remetente.
+    repeat_interval: 4h

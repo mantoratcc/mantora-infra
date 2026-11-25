@@ -1,0 +1,26 @@
+# A fonte de dados.
+#
+# Provisionada por arquivo, e não clicada na interface: assim ela existe no repositório, sobe
+# junto e é a mesma em qualquer máquina. Painel configurado à mão vive só no volume de quem
+# configurou.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+
+    # O uid é fixo de propósito: os painéis e as regras de alerta referenciam a fonte por ele.
+    # Deixando o Grafana sortear, cada ambiente geraria um uid diferente e os painéis subiriam
+    # apontando para o vazio.
+    uid: prometheus
+
+    # Nome de serviço do Compose. No Kubernetes é o Service, e o arquivo equivalente está em
+    # ../../../k8s/base/grafana-configmap.yaml.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # Igual ao scrape_interval do Prometheus: informa ao Grafana o passo mínimo e evita que
+      # ele peça resolução que o dado não tem.
+      timeInterval: 15s

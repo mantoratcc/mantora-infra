@@ -1,0 +1,22 @@
+# O .env de verdade NUNCA entra no repositório.
+#
+# Ele carrega SUPABASE_SERVICE_ROLE_KEY, que é credencial de administrador total do projeto
+# Supabase: quem a tem lê e escreve qualquer tabela, ignorando as políticas de acesso. Não é
+# uma senha que se troca sem consequência — trocá-la derruba todo cliente que a usa.
+#
+# O que fica versionado é o .env.example, com os nomes das variáveis e nenhum valor real.
+# Quem clonar copia o exemplo e preenche:
+#
+#   cp compose/.env.example compose/.env
+#
+.env
+*.env
+!.env.example
+!*.env.example
+
+# Dados que os contêineres escrevem, se alguém apontar um bind mount para cá
+dados/
+*.vhdx
+
+# Saída de ferramenta local
+*.log

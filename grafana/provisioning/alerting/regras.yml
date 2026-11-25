@@ -1,0 +1,370 @@
+# As regras de alerta.
+#
+# Ficam aqui, e não no Prometheus, porque é o Grafana que notifica: regra avaliada pelo
+# Prometheus precisaria de um Alertmanager no meio para virar e-mail. Um lugar só evita o pior
+# resultado possível — duas definições do mesmo alerta discordando sobre quando acender.
+#
+# Cada regra tem a mesma forma de três partes: `A` é a consulta, e `C` é o corte que a
+# transforma em "acende" ou "não acende". Toda consulta é `instant` porque o que se quer saber
+# é o estado agora, não a série inteira.
+#
+# `noDataState: OK` é deliberado em todas elas, e é o detalhe que mais engana: estas consultas
+# já filtram o problema, então "nenhuma série" significa "está tudo bem". Com o padrão
+# (`NoData`), o Grafana trataria sistema saudável como falha de coleta e mandaria e-mail
+# dizendo que não sabe — justamente quando não há nada a dizer.
+#
+# Sobre os nomes de série da aplicação: o adaptador do prometheus-net monta o nome juntando
+# o do medidor ao do instrumento. Medidor `Mantora` + instrumento `automacoes.execucoes` dá
+# `mantora_automacoes_execucoes` — conferido no /metrics em execução. Duas armadilhas que já
+# custaram caro aqui:
+#
+#   1. Os instrumentos NÃO podem se chamar `mantora.automacoes.execucoes`, senão o nome sai
+#      com o prefixo em dobro (`mantora_mantora_...`) e estas consultas voltam vazias.
+#   2. Não existe sufixo `_total`. O adaptador exporta o contador como `gauge`, e a série é
+#      monotônica — `rate()` segue válido, mas quem procurar `..._total` não acha nada.
+#
+# Sobre as sondas de disponibilidade (`up`, `pg_up`, `redis_up`): a expressão é a métrica
+# crua, com limiar `lt 1`, e NÃO `up == 0` com limiar `gt 0`. Em PromQL o `== 0` é filtro,
+# não teste: devolve a série com o valor 0. O limiar recebia 0 e perguntava se era maior que
+# zero, então alvo fora do ar — que vale exatamente 0 — nunca disparava. As três regras
+# nasceram assim e o defeito só apareceu ao derrubar um alvo de verdade.
+apiVersion: 1
+
+groups:
+  # -------------------------------------------------------------------------
+  - orgId: 1
+    name: disponibilidade
+    folder: Mantora
+    interval: 1m
+    rules:
+      - uid: mantora-alvo-fora
+        title: Alvo fora do ar
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: critica
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.papel }}) não responde"
+          description: >-
+            O alvo está sem resposta há mais de um minuto. Se for a API, a aplicação está fora;
+            se for o worker, nenhuma automação roda e nenhum webhook sai — e a tela de quem usa
+            não muda, o que parece silêncio normal.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: up
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+
+      - uid: mantora-postgres-fora
+        title: Postgres inacessível
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: critica
+        annotations:
+          summary: "Postgres inacessível"
+          description: >-
+            Sem banco a API não atende nada. A sonda de prontidão já deve ter tirado as
+            instâncias de circulação.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: pg_up
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+
+      - uid: mantora-redis-fora
+        title: Redis inacessível
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: alta
+        annotations:
+          summary: "Redis inacessível"
+          description: >-
+            O cache e o backplane do SignalR dependem dele. Com mais de uma réplica da API, as
+            mensagens param de cruzar instâncias: quem está conectado a uma réplica deixa de
+            receber o que a outra publicou.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: redis_up
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+
+  # -------------------------------------------------------------------------
+  - orgId: 1
+    name: requisicoes
+    folder: Mantora
+    interval: 1m
+    rules:
+      # 5% em cinco minutos, e não a primeira falha: erro isolado acontece, e alerta por erro
+      # isolado é alerta que ninguém mais lê.
+      - uid: mantora-erro-5xx
+        title: Muito erro de servidor
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: alta
+        annotations:
+          summary: "Mais de 5% das requisições falhando"
+          description: >-
+            A taxa de respostas 5xx passou de 5% na média dos últimos cinco minutos.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                sum(rate(http_requests_received_total{code=~"5.."}[5m]))
+                /
+                sum(rate(http_requests_received_total[5m]))
+                > 0.05
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+
+      - uid: mantora-resposta-lenta
+        title: Resposta lenta
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: media
+        annotations:
+          summary: "p95 de resposta acima de 1s"
+          description: >-
+            Noventa e cinco por cento das requisições estão levando mais de um segundo. A
+            janela é de dez minutos para não acender em pico de uso normal.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))
+                > 1
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+
+  # -------------------------------------------------------------------------
+  - orgId: 1
+    name: trabalho-de-fundo
+    folder: Mantora
+    interval: 1m
+    rules:
+      # Este é o alerta que justifica a instrumentação: nenhuma métrica de plataforma sabe o
+      # que é uma automação esgotada. É trabalho que falhou todas as tentativas e que ninguém
+      # vai refazer — e, da tela, é indistinguível de não ter havido nada para fazer.
+      - uid: mantora-automacao-desistiu
+        title: Automações esgotando as tentativas
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: alta
+        annotations:
+          summary: "Automações esgotando as tentativas"
+          description: >-
+            Fatos de automação estão falhando até o fim das retentativas. A reação que alguém
+            configurou não aconteceu e não vai acontecer.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                sum(rate(mantora_automacoes_execucoes{desfecho="esgotado"}[10m])) > 0
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+
+      - uid: mantora-webhook-desistiu
+        title: Entregas de webhook abandonadas
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: media
+        annotations:
+          summary: "Entregas de webhook sendo abandonadas"
+          description: >-
+            Eventos que um sistema externo deveria receber foram descartados depois de esgotar
+            as tentativas. Pode ser receptor de terceiro fora do ar — ou assinatura a ponto de
+            ser desligada.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                sum(rate(mantora_webhooks_entregas{desfecho="desistido"}[10m])) > 0
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+
+  # -------------------------------------------------------------------------
+  - orgId: 1
+    name: conteineres
+    folder: Mantora
+    interval: 1m
+    rules:
+      # `changes` e não `increase`: o horário de início é um medidor, não um contador. Num
+      # reinício ele salta para um valor novo, e é a mudança que interessa.
+      - uid: mantora-conteiner-reiniciando
+        title: Contêiner reiniciando
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: alta
+        annotations:
+          summary: "{{ $labels.name }} reiniciou"
+          description: >-
+            Houve reinício nos últimos quinze minutos. Uma vez é ruído; repetido é processo
+            morrendo no arranque — na Mantora quase sempre segredo faltando, porque o cofre
+            derruba a API de propósito nesse caso.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 1200, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: changes(container_start_time_seconds{name=~"mantora-.+"}[15m]) > 0
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+
+      # O filtro `> 0` no limite não é detalhe: contêiner sem limite declarado reporta limite
+      # zero, a divisão vira infinito, e infinito passa de qualquer corte — o alerta acenderia
+      # para todo contêiner no primeiro instante. Com o filtro, a regra só vale onde há limite
+      # para comparar, que é o caso dos manifestos do Kubernetes.
+      - uid: mantora-memoria-alta
+        title: Contêiner perto do limite de memória
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severidade: media
+        annotations:
+          summary: "{{ $labels.name }} perto do limite de memória"
+          description: >-
+            Acima de 85% do limite. Passando dele, o contêiner é morto pelo kernel sem log de
+            aplicação nenhum: o processo simplesmente desaparece.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: >-
+                container_memory_usage_bytes{name=~"mantora-.+"}
+                /
+                (container_spec_memory_limit_bytes{name=~"mantora-.+"} > 0)
+                > 0.85
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }

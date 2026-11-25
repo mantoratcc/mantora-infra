@@ -1,0 +1,69 @@
+# O que o Prometheus coleta no ambiente de Compose.
+#
+# Os nomes de host são os nomes de serviço do docker-compose.yml: dentro da rede do Compose o
+# Docker resolve cada um, e nenhuma dessas portas precisa ser publicada para a coleta
+# funcionar — é por isso que `/metrics` não aparece no Caddyfile.
+#
+# No Kubernetes esta lista some: lá os alvos são descobertos por anotação no pod. Ver
+# ../k8s/base/prometheus-configmap.yaml.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    ambiente: compose
+
+
+scrape_configs:
+  # -------------------------------------------------------------------------
+  # A aplicação
+  # -------------------------------------------------------------------------
+  # API e worker são a mesma imagem com a chave de filas invertida, e por isso o mesmo job com
+  # dois alvos: o rótulo `papel` é o que separa "a API está fora" de "o worker está fora", que
+  # são incidentes diferentes — sem o worker, nenhuma automação roda e a tela não muda.
+  - job_name: mantora-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8080"]
+        labels:
+          papel: api
+      - targets: ["worker:8080"]
+        labels:
+          papel: worker
+
+  # -------------------------------------------------------------------------
+  # Contêineres e máquina
+  # -------------------------------------------------------------------------
+  # O cAdvisor é quem responde por contêiner, independente da linguagem de cada um: é ele que
+  # mostra o Postgres consumindo memória e o worker reiniciando.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # -------------------------------------------------------------------------
+  # Dependências
+  # -------------------------------------------------------------------------
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  # -------------------------------------------------------------------------
+  # O próprio instrumental
+  # -------------------------------------------------------------------------
+  # Um coletor que para de coletar sem avisar é o pior modo de falha de um painel: tudo fica
+  # verde porque nada chega. Por isso ele se mede.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]

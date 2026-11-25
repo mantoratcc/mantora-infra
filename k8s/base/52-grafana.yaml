@@ -1,0 +1,151 @@
+# Grafana e a caixa de entrada onde o alerta chega.
+#
+# Os arquivos de provisionamento e os painéis não estão escritos aqui: são os mesmos de
+# deploy/grafana/, transformados em ConfigMap pelo kustomization em deploy/kustomization.yaml.
+# Uma cópia só — painel que existe duas vezes divergiria na primeira correção.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-grafana
+  namespace: mantora
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      securityContext:
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.5.1
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: usuario
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: senha
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+
+            # O SMTP é o que transforma "a regra está em Firing" em um e-mail que se abre na
+            # tela. Aponta para o Mailpit do próprio namespace: nenhuma conta de provedor
+            # envolvida, e nada sai do cluster.
+            - name: GF_SMTP_ENABLED
+              value: "true"
+            - name: GF_SMTP_HOST
+              value: "mailpit:1025"
+            - name: GF_SMTP_FROM_ADDRESS
+              value: "alertas@mantora.local"
+            - name: GF_SMTP_FROM_NAME
+              value: "Mantora"
+            - name: GF_SMTP_SKIP_VERIFY
+              value: "true"
+          volumeMounts:
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: provedores
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: alerting
+              mountPath: /etc/grafana/provisioning/alerting
+            - name: paineis
+              mountPath: /var/lib/grafana/dashboards
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: provedores
+          configMap:
+            name: grafana-provedores
+        - name: alerting
+          configMap:
+            name: grafana-alerting
+        - name: paineis
+          configMap:
+            name: grafana-paineis
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: mantora
+spec:
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-mailpit
+  namespace: mantora
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mailpit
+  template:
+    metadata:
+      labels:
+        app: mailpit
+    spec:
+      containers:
+        - name: mailpit
+          image: axllent/mailpit:v1.21
+          ports:
+            - name: smtp
+              containerPort: 1025
+            - name: http
+              containerPort: 8025
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailpit
+  namespace: mantora
+spec:
+  selector:
+    app: mailpit
+  ports:
+    - name: smtp
+      port: 1025
+      targetPort: smtp
+    - name: http
+      port: 8025
+      targetPort: http

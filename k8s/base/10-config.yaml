@@ -1,0 +1,85 @@
+# A configuração da aplicação, dividida pelo que é segredo e pelo que não é.
+#
+# A divisão não é burocracia: o ConfigMap pode ser lido por quem tem acesso de leitura ao
+# namespace e aparece inteiro em `kubectl describe`. Endereço de serviço pode; chave de serviço
+# do Supabase não.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mantora-config
+  namespace: mantora
+data:
+  ASPNETCORE_ENVIRONMENT: "Production"
+  ASPNETCORE_URLS: "http://+:8080"
+
+  # Nomes de Service do namespace. O cluster resolve cada um por DNS interno.
+  ConnectionStrings__Redis: "redis:6379"
+
+  # O TLS termina no Ingress; aqui dentro é HTTP puro. Com o redirect ligado, toda chamada
+  # vinda do Ingress voltaria 307 para um endereço que a API não atende.
+  Https__Redirecionar: "false"
+
+  # Quem recolhe log aqui é o cluster, pela saída padrão. Arquivo em pod é arquivo que
+  # desaparece com o pod, depois de encher o disco do nó.
+  Serilog__Arquivo__Habilitado: "false"
+
+  # Numa rede de cluster todo destino é endereço privado. Sem isto, a guarda que impede a API
+  # de varrer a rede interna bloquearia qualquer webhook de teste.
+  Webhooks__PermitirRedeLocal: "true"
+
+  # O LiveKit não sobe no cluster: WebRTC exigiria rede de host e uma faixa de UDP, o que não
+  # acrescenta nada ao que está sendo avaliado aqui. Continua no compose do backend.
+  LiveKit__Url: "ws://host.docker.internal:7880"
+---
+# ATENÇÃO: este arquivo é o exemplo, com valores de exemplo, e está versionado.
+#
+# Em uso de verdade, os valores entram por `kubectl create secret` ou por um cofre externo, e
+# este arquivo serve só para dizer **quais** chaves existem. A lista está completa: cada uma
+# delas é lida no construtor de um serviço singleton, e qualquer uma faltando não dá erro de
+# configuração — dá CrashLoopBackOff, porque o pod morre antes de atender.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mantora-secret
+  namespace: mantora
+type: Opaque
+stringData:
+  # O Postgres sobe no cluster, e esta é a senha dele. O StatefulSet lê a mesma chave.
+  POSTGRES_PASSWORD: "mantora_local"
+
+  ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=mantora;Username=mantora;Password=mantora_local"
+
+  # Identidade e arquivos continuam no Supabase: o banco virou contêiner, o login não.
+  Supabase__Url: "https://SEU_PROJETO.supabase.co"
+  Supabase__AnonKey: "PREENCHA"
+  Supabase__ServiceRoleKey: "PREENCHA"
+
+  # Sem ela o CofreNoArranque derruba a API de propósito: é melhor não subir do que gravar
+  # credencial de integração em claro.
+  #
+  # O valor abaixo é DESCARTÁVEL: foi gerado só para este arquivo versionado, nunca cifrou
+  # nada, e está aqui apenas para que `kubectl apply -k .` suba num cluster limpo sem edição
+  # prévia. Ele cifra as credenciais que os usuários salvam nas integrações, então num ambiente
+  # real gere a sua e NÃO a deixe em git:
+  #
+  #   openssl rand -base64 32
+  #   kubectl -n mantora create secret generic mantora-secret \
+  #     --from-literal=Integrations__MasterKeys="1:<a saída acima>" ...
+  #
+  # O prefixo `1:` é a versão da chave. Rotacionar é acrescentar `2:<nova>` ANTES da antiga,
+  # mantendo a velha na lista: o que já foi cifrado com a 1 continua legível.
+  Integrations__MasterKeys: "1:WX7HohcmKVhcLza1nTrUrB15s+dvjAUZFJJotTUy8aI="
+
+  LiveKit__ApiKey: "devkey"
+  LiveKit__ApiSecret: "devsecret_mantora_local_only_change_in_production"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-admin
+  namespace: mantora
+type: Opaque
+stringData:
+  usuario: "admin"
+  senha: "admin"

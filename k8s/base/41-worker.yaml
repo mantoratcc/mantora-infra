@@ -1,0 +1,69 @@
+# O worker: uma réplica, e só ele com as filas.
+#
+# Mesma imagem da API, mesma entrada, uma variável de ambiente invertida. É o que permite a API
+# escalar sem que a automação duplique: o `AutomationWorker` não tem trava distribuída — a
+# coluna `locked_until` existe na tabela, mas o `FOR UPDATE SKIP LOCKED` não foi escrito.
+#
+# `replicas: 1` aqui não é provisório: é a trava. Subir para 2 faria o mesmo fato ser
+# processado duas vezes, e a automação é justamente o que o usuário não está olhando.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mantora-worker
+  namespace: mantora
+  labels:
+    app: mantora-worker
+spec:
+  replicas: 1
+  # Recreate, e não RollingUpdate: numa atualização, o rolling subiria o pod novo antes de
+  # derrubar o antigo, e por alguns segundos haveria dois processando a mesma fila.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mantora-worker
+  template:
+    metadata:
+      labels:
+        app: mantora-worker
+        papel: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: worker
+          image: mantora/api:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: mantora-config
+            - secretRef:
+                name: mantora-secret
+          env:
+            - name: Workers__Habilitados
+              value: "true"
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          # Sem sonda de prontidão: o worker não recebe tráfego, então não há de onde tirá-lo.
+          # Prontidão aqui só serviria para pintar o pod de vermelho sem consequência.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
